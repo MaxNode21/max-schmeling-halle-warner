@@ -7,6 +7,8 @@ from contextlib import redirect_stdout
 from datetime import date
 from unittest import mock
 
+import requests
+
 import main
 
 # Nachgebaut nach dem Aufbau der Eventseite: Jede Veranstaltung ist ein Link
@@ -52,6 +54,44 @@ BEISPIELSEITE = """<!doctype html>
   <span>9.30 Uhr</span><h3>Frühjahrsmesse</h3></a>
 </body></html>
 """
+
+
+# Ein Termin genau so, wie die Eventseite ihn im November 2026 ausliefert
+# (Link mit verschachtelten divs und Button).
+ECHTER_AUSSCHNITT = """<!DOCTYPE html>
+<html class="no-js" lang="de"><head><meta charset="utf-8">
+<title>Max-Schmeling-Halle - Max-Schmeling-Halle Veranstaltungen</title></head><body>
+<a data-month="11" data-year="2026" data-headline="berq" data-type="concert"
+   title="berq Max-Schmeling-Halle 2026-11-28" class="ticketWrap msh concert "
+   href="/events/event/berq-max-schmeling-halle-2026-11-28"> <span class="location"> Max-Schmeling-Halle </span>
+  <div class="inner">
+    <div class="event-date-teaser-image">
+      <div class="event-date"> <span class="date-output"> <span class="weekday">Sa.,</span> <span class="day">28.</span> <span class="month">November</span> <span class="year">'26</span> </span> <span class="begin"> 20:00 Uhr </span> </div>
+    </div>
+    <div class="event-title "> <span class="title"> berq </span> <span class="eventSubtitle"> Tour 2026<br>Support: Emma Rose </span> </div>
+    <div class="event-status-ticket-button">
+      <div class="ticket-status"> <span class="ticketSignal sold-out msh">ausverkauft</span> </div>
+      <div class="ticketOrder">
+        <button title="berq Infos"> <span class="event-ticket sold-out"> Infos </span> </button>
+      </div>
+    </div>
+  </div>
+</a></body></html>
+"""
+
+SPERRSEITE = (
+    "<html><head><title>Zugriff wird geprüft</title><script>pruefen()</script>"
+    "</head><body>Bitte einen Moment Geduld.</body></html>"
+)
+
+
+def antwort(html, status=200):
+    response = requests.Response()
+    response.status_code = status
+    response._content = html.encode("utf-8")
+    response.url = main.URL
+    response.headers["Content-Type"] = "text/html; charset=utf-8"
+    return response
 
 
 def events():
@@ -116,6 +156,14 @@ class ExtractEventsTest(unittest.TestCase):
         messe = finde("Frühjahrsmesse")
         self.assertEqual(messe.day, date(2027, 3, 3))
         self.assertEqual(messe.start, "09:30")
+
+    def test_aktueller_seitenaufbau(self):
+        with redirect_stdout(io.StringIO()):
+            [event] = main.extract_events(ECHTER_AUSSCHNITT.encode("utf-8"))
+        self.assertEqual(event.day, date(2026, 11, 28))
+        self.assertEqual(event.start, "20:00")
+        self.assertEqual(event.title, "berq Tour 2026 Support: Emma Rose")
+        self.assertTrue(event.url.endswith("/berq-max-schmeling-halle-2026-11-28"))
 
     def test_bytes_mit_umlauten_werden_richtig_dekodiert(self):
         with redirect_stdout(io.StringIO()):
@@ -193,11 +241,56 @@ class AblaufTest(unittest.TestCase):
 
     def test_seite_ohne_erkennbare_termine_ist_ein_fehler(self):
         session = mock.Mock()
-        session.get.return_value = mock.Mock(
-            content=b"<html><body>Wartungsarbeiten</body></html>", url=main.URL
+        session.get.return_value = antwort(
+            "<html><body>Wartungsarbeiten</body></html>"
         )
-        with self.assertRaises(RuntimeError):
-            main.fetch_events(session)
+        with (
+            redirect_stdout(io.StringIO()),
+            self.assertRaises(RuntimeError) as fehler,
+        ):
+            main.fetch_events(session, sleep=lambda _: None)
+        # Beide Kennungen probiert, und die Meldung zeigt, was ankam.
+        self.assertEqual(session.get.call_count, 2)
+        self.assertIn("Wartungsarbeiten", str(fehler.exception))
+        self.assertIn("HTTP 200", str(fehler.exception))
+
+    def test_sperrseite_fuer_browser_dann_klappt_ehrliche_kennung(self):
+        session = mock.Mock()
+        session.get.side_effect = [antwort(SPERRSEITE), antwort(ECHTER_AUSSCHNITT)]
+        pausen = []
+        with redirect_stdout(io.StringIO()) as ausgabe:
+            gefunden = main.fetch_events(session, sleep=pausen.append)
+
+        self.assertEqual([event.day for event in gefunden], [date(2026, 11, 28)])
+        self.assertEqual(pausen, [main.PAUSE_ZWISCHEN_ABRUFEN])
+        kennungen = [
+            aufruf.kwargs["headers"]["User-Agent"]
+            for aufruf in session.get.call_args_list
+        ]
+        self.assertEqual(
+            kennungen,
+            [
+                main.BROWSER_HEADERS["User-Agent"],
+                main.SKRIPT_HEADERS["User-Agent"],
+            ],
+        )
+        self.assertIn("Zugriff wird geprüft", ausgabe.getvalue())
+
+    def test_http_fehler_beim_ersten_abruf_wird_ueberbrueckt(self):
+        session = mock.Mock()
+        session.get.side_effect = [antwort("verboten", 403), antwort(ECHTER_AUSSCHNITT)]
+        with redirect_stdout(io.StringIO()):
+            gefunden = main.fetch_events(session, sleep=lambda _: None)
+        self.assertEqual(len(gefunden), 1)
+
+    def test_erster_abruf_klappt_ohne_pause(self):
+        session = mock.Mock()
+        session.get.return_value = antwort(ECHTER_AUSSCHNITT)
+        pausen = []
+        with redirect_stdout(io.StringIO()):
+            main.fetch_events(session, sleep=pausen.append)
+        self.assertEqual(session.get.call_count, 1)
+        self.assertEqual(pausen, [])
 
     def test_trockenlauf_sendet_nichts(self):
         with (

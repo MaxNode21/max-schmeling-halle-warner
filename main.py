@@ -12,6 +12,7 @@ ntfy eine Push-Nachricht, wenn dort heute eine Veranstaltung stattfindet.
 import argparse
 import os
 import re
+import time
 from dataclasses import dataclass
 from datetime import date, datetime
 from urllib.parse import urljoin
@@ -29,14 +30,33 @@ BERLIN = ZoneInfo("Europe/Berlin")
 # Öffentlicher ntfy-Kanal: Jeder kann ihn in der ntfy-App abonnieren.
 KANAL_NAME = "max-schmeling-halle-warner"
 
+# Vollständige, aktuelle Browser-Kennung. Die alte Kennung ("Chrome/130"
+# ohne "KHTML, like Gecko") sah nach Bot aus und war zwei Jahre veraltet.
 BROWSER_HEADERS = {
     "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 Chrome/130 Safari/537.36"
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36"
     ),
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "de-DE,de;q=0.9,en;q=0.8",
 }
+
+# Zweiter Versuch mit ehrlicher Kennung: Manche Schutzfilter halten Skripte
+# auf, die sich als Browser ausgeben, lassen erkennbare Skripte aber durch.
+SKRIPT_HEADERS = {
+    "User-Agent": (
+        "max-schmeling-halle-warner/1.1 "
+        "(+https://github.com/MaxNode21/max-schmeling-halle-warner)"
+    ),
+    "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "de-DE,de;q=0.9",
+}
+
+ABRUF_VARIANTEN = (
+    ("als Browser", BROWSER_HEADERS),
+    ("als Skript", SKRIPT_HEADERS),
+)
+PAUSE_ZWISCHEN_ABRUFEN = 15  # Sekunden
 
 MONATE = {
     "jan": 1,
@@ -251,25 +271,55 @@ def extract_events(html, base_url=URL):
     return events
 
 
-def fetch_events(session):
-    response = session.get(URL, headers=BROWSER_HEADERS, timeout=20)
-    response.raise_for_status()
+def describe_page(response):
+    """Kurzinfo über eine Antwort ohne Termine: Zeigt in Log und Fehler-Push,
+    was wirklich ankam (Sperr- oder Prüfseite, Wartung, leere Seite ...)."""
+    soup = BeautifulSoup(response.content, "html.parser")
+    title = soup.title.get_text(" ", strip=True) if soup.title else "–"
+    links = len(soup.find_all("a"))
+    for tag in soup(["script", "style", "noscript"]):
+        tag.decompose()
+    text = " ".join(soup.get_text(" ").split())
+    return (
+        f"HTTP {response.status_code}, {len(response.content)} Bytes, "
+        f"Titel „{title[:60]}“, {links} Links, Text „{text[:120]}“"
+    )
 
-    # Bytes statt response.text: Ohne charset im HTTP-Header nimmt requests
-    # ISO-8859-1 an und macht aus "März" Zeichensalat. BeautifulSoup liest die
-    # Kodierung dagegen aus dem <meta>-Tag der Seite.
-    events = extract_events(response.content, response.url)
 
-    # Die Eventseite enthält normalerweise viele zukünftige Termine.
-    # Falls gar nichts erkannt wird, ist eher der Seitenaufbau geändert worden
-    # als dass tatsächlich kein einziges Event existiert.
-    if not events:
-        raise RuntimeError(
-            "Keine Veranstaltungen auf der Eventseite erkannt. "
-            "Möglicherweise hat sich das Webseitenformat geändert."
-        )
+def fetch_events(session, pause=PAUSE_ZWISCHEN_ABRUFEN, sleep=time.sleep):
+    probleme = []
 
-    return events
+    for nummer, (art, headers) in enumerate(ABRUF_VARIANTEN):
+        if nummer:
+            sleep(pause)
+
+        try:
+            response = session.get(URL, headers=headers, timeout=20)
+            response.raise_for_status()
+        except requests.RequestException as exc:
+            print(f"Abruf {art} fehlgeschlagen: {type(exc).__name__}: {exc}")
+            probleme.append(f"{art}: {type(exc).__name__}: {exc}")
+            continue
+
+        # Bytes statt response.text: Ohne charset im HTTP-Header nimmt requests
+        # ISO-8859-1 an und macht aus "März" Zeichensalat. BeautifulSoup liest
+        # die Kodierung dagegen aus dem <meta>-Tag der Seite.
+        events = extract_events(response.content, response.url)
+        if events:
+            if probleme:
+                print(f"Hinweis: Erst der Abruf {art} hat Termine geliefert.")
+            return events
+
+        # Die Eventseite enthält normalerweise viele zukünftige Termine. Wird
+        # nichts erkannt, kam vermutlich eine andere Seite an (z. B. eine
+        # Bot-Sperre) oder der Seitenaufbau hat sich geändert.
+        beschreibung = describe_page(response)
+        print(f"Abruf {art}: keine Termine erkannt ({beschreibung})")
+        probleme.append(f"{art}: {beschreibung}")
+
+    raise RuntimeError(
+        "Keine Veranstaltungen auf der Eventseite erkannt. " + " | ".join(probleme)
+    )
 
 
 # --- Nachrichten bauen -----------------------------------------------------
@@ -395,7 +445,7 @@ def main(argv=None):
             notify(
                 Notification(
                     "Max-Schmeling-Halle: Skriptfehler",
-                    f"{type(exc).__name__}: {exc}"[:500],
+                    f"{type(exc).__name__}: {exc}"[:1000],
                     click=github_run_url(),
                     tags=("warning",),
                 )

@@ -38,4 +38,7 @@ python -m unittest -v
 - Der Check läuft täglich um 07:47 Uhr Berliner Zeit. GitHub startet geplante Läufe manchmal etwas später.
 - GitHub schaltet geplante Workflows in öffentlichen Repos ab, wenn 60 Tage lang nichts im Repo passiert ist.
   Dann unter **Actions → Parkplatz Checker** auf **Enable workflow** klicken.
-- Erkennt das Skript gar keine Termine mehr (z. B. nach einem Website-Umbau), kommt eine Fehler-Push mit Link zum Log.
+- Liefert die Eventseite keine Termine, ruft das Skript sie nach 15 Sekunden ein zweites Mal ab,
+  diesmal mit einer ehrlichen Skript-Kennung statt einer Browser-Kennung (hilft gegen Bot-Sperren).
+- Erkennt das Skript auch dann keine Termine (z. B. nach einem Website-Umbau), kommt eine Fehler-Push mit Link zum Log.
+  Sie zeigt HTTP-Status, Seitentitel und einen Textauszug dessen, was tatsächlich ankam.
