@@ -79,9 +79,11 @@ ECHTER_AUSSCHNITT = """<!DOCTYPE html>
 </a></body></html>
 """
 
+# So sah die Bot-Prüfung der Website im Log vom 28.11.2026 aus.
 SPERRSEITE = (
-    "<html><head><title>Zugriff wird geprüft</title><script>pruefen()</script>"
-    "</head><body>Bitte einen Moment Geduld.</body></html>"
+    "<html><head><title>Einen Moment bitte …</title><script>pruefen()</script>"
+    "</head><body><h1>Einen Moment bitte …</h1><div>Loader</div>"
+    "<p>Bitte warten Sie, während Ihre Anfrage geprüft wird …</p></body></html>"
 )
 
 
@@ -251,8 +253,33 @@ class AblaufTest(unittest.TestCase):
             main.fetch_events(session, sleep=lambda _: None)
         # Alle Versuche gemacht, und die Meldung zeigt, was ankam.
         self.assertEqual(session.get.call_count, len(main.ABRUF_VERSUCHE))
+        self.assertNotIsInstance(fehler.exception, main.BotPruefung)
         self.assertIn("Wartungsarbeiten", str(fehler.exception))
         self.assertIn("HTTP 200", str(fehler.exception))
+
+    def test_bot_pruefung_wird_als_solche_erkannt(self):
+        session = mock.Mock()
+        session.get.return_value = antwort(SPERRSEITE)
+        with (
+            redirect_stdout(io.StringIO()),
+            self.assertRaises(main.BotPruefung) as fehler,
+        ):
+            main.fetch_events(session, sleep=lambda _: None)
+        self.assertEqual(session.get.call_count, len(main.ABRUF_VERSUCHE))
+        self.assertIn("Einen Moment bitte", str(fehler.exception))
+
+    def test_bei_bot_pruefung_keine_push_aber_lauf_schlaegt_fehl(self):
+        with (
+            mock.patch.object(
+                main, "fetch_events", side_effect=main.BotPruefung("gesperrt")
+            ),
+            mock.patch.object(main, "send_notification") as senden,
+            redirect_stdout(io.StringIO()) as ausgabe,
+            self.assertRaises(main.BotPruefung),
+        ):
+            main.main(["--datum", "2026-11-28"])
+        senden.assert_not_called()
+        self.assertIn("Keine Push gesendet", ausgabe.getvalue())
 
     def test_sperrseite_fuer_browser_dann_klappt_ehrliche_kennung(self):
         session = mock.Mock()
@@ -274,20 +301,7 @@ class AblaufTest(unittest.TestCase):
                 main.SKRIPT_HEADERS["User-Agent"],
             ],
         )
-        self.assertIn("Zugriff wird geprüft", ausgabe.getvalue())
-
-    def test_erst_der_dritte_versuch_liefert_termine(self):
-        session = mock.Mock()
-        session.get.side_effect = [
-            antwort(SPERRSEITE),
-            antwort(SPERRSEITE),
-            antwort(ECHTER_AUSSCHNITT),
-        ]
-        pausen = []
-        with redirect_stdout(io.StringIO()):
-            gefunden = main.fetch_events(session, sleep=pausen.append)
-        self.assertEqual(len(gefunden), 1)
-        self.assertEqual(pausen, [15, 60])
+        self.assertIn("Einen Moment bitte", ausgabe.getvalue())
 
     def test_http_fehler_beim_ersten_abruf_wird_ueberbrueckt(self):
         session = mock.Mock()

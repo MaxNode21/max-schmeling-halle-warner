@@ -38,8 +38,10 @@ python -m unittest -v
 - Der Check läuft täglich um 07:47 Uhr Berliner Zeit. GitHub startet geplante Läufe manchmal etwas später.
 - GitHub schaltet geplante Workflows in öffentlichen Repos ab, wenn 60 Tage lang nichts im Repo passiert ist.
   Dann unter **Actions → Parkplatz Checker** auf **Enable workflow** klicken.
-- Liefert die Eventseite keine Termine (kam Ende November 2026 zeitweise vor), ruft das Skript sie
-  bis zu zweimal erneut ab: nach 15 Sekunden mit einer ehrlichen Skript-Kennung statt einer
-  Browser-Kennung (hilft gegen Bot-Sperren), nach weiteren 60 Sekunden noch einmal als Browser.
-- Erkennt das Skript auch dann keine Termine (z. B. nach einem Website-Umbau), kommt eine Fehler-Push mit Link zum Log.
-  Sie zeigt HTTP-Status, Seitentitel und einen Textauszug dessen, was tatsächlich ankam.
+- Seit Ende November 2026 hat die Website eine Bot-Prüfung („Einen Moment bitte …“), die Abrufe von
+  GitHub oft aufhält. Das Skript versucht es dann nach 15 Sekunden noch einmal mit einer ehrlichen
+  Skript-Kennung. Bleibt es bei der Prüfung, wird **keine Push** gesendet: Der Lauf schlägt nur fehl,
+  und im Log steht „Keine Push gesendet: Die Bot-Prüfung der Website hat den Abruf aufgehalten“.
+  Die Prüfung wird respektiert und nicht umgangen.
+- Erkennt das Skript aus einem anderen Grund keine Termine (z. B. nach einem Website-Umbau), kommt eine
+  Fehler-Push mit Link zum Log. Sie zeigt HTTP-Status, Seitentitel und einen Textauszug dessen, was ankam.
