@@ -12,6 +12,7 @@ ntfy eine Push-Nachricht, wenn dort heute eine Veranstaltung stattfindet.
 import argparse
 import os
 import re
+import time
 from dataclasses import dataclass
 from datetime import date, datetime
 from urllib.parse import urljoin
@@ -29,14 +30,39 @@ BERLIN = ZoneInfo("Europe/Berlin")
 # Öffentlicher ntfy-Kanal: Jeder kann ihn in der ntfy-App abonnieren.
 KANAL_NAME = "max-schmeling-halle-warner"
 
+# Vollständige, aktuelle Browser-Kennung. Die alte Kennung ("Chrome/130"
+# ohne "KHTML, like Gecko") sah nach Bot aus und war zwei Jahre veraltet.
 BROWSER_HEADERS = {
     "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 Chrome/130 Safari/537.36"
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36"
     ),
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "de-DE,de;q=0.9,en;q=0.8",
 }
+
+# Zweiter Versuch mit ehrlicher Kennung: Manche Schutzfilter halten Skripte
+# auf, die sich als Browser ausgeben, lassen erkennbare Skripte aber durch.
+SKRIPT_HEADERS = {
+    "User-Agent": (
+        "max-schmeling-halle-warner/1.1 "
+        "(+https://github.com/MaxNode21/max-schmeling-halle-warner)"
+    ),
+    "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "de-DE,de;q=0.9",
+}
+
+# (Pause davor in s, Art, Header)
+ABRUF_VERSUCHE = (
+    (0, "als Browser", BROWSER_HEADERS),
+    (15, "als Skript", SKRIPT_HEADERS),
+)
+
+# Seit Ende November 2026 hält eine Bot-Prüfung der Website viele Abrufe aus
+# GitHub Actions auf: HTTP 200 mit „Einen Moment bitte … Bitte warten Sie,
+# während Ihre Anfrage geprüft wird …“ statt der Eventseite. Die Prüfung wird
+# respektiert und nicht umgangen; an solchen Tagen gibt es keine Push.
+BOT_PRUEFUNG_RE = re.compile(r"Einen Moment bitte|Anfrage geprüft wird", re.IGNORECASE)
 
 MONATE = {
     "jan": 1,
@@ -106,6 +132,10 @@ SPORT_RE = re.compile(
     re.IGNORECASE,
 )
 KONZERT_RE = re.compile(r"konzert|tournee|tour\b|\blive\b|unplugged", re.IGNORECASE)
+
+
+class BotPruefung(RuntimeError):
+    """Die Website hat den Abruf mit ihrer Bot-Prüfung aufgehalten."""
 
 
 @dataclass(frozen=True)
@@ -251,25 +281,63 @@ def extract_events(html, base_url=URL):
     return events
 
 
-def fetch_events(session):
-    response = session.get(URL, headers=BROWSER_HEADERS, timeout=20)
-    response.raise_for_status()
+def describe_page(response):
+    """Kurzinfo über eine Antwort ohne Termine, damit Log und Fehler-Push zeigen,
+    was wirklich ankam (Bot-Prüfung, Wartung, leere Seite ...).
 
-    # Bytes statt response.text: Ohne charset im HTTP-Header nimmt requests
-    # ISO-8859-1 an und macht aus "März" Zeichensalat. BeautifulSoup liest die
-    # Kodierung dagegen aus dem <meta>-Tag der Seite.
-    events = extract_events(response.content, response.url)
+    Gibt (Beschreibung, ist_bot_pruefung) zurück."""
+    soup = BeautifulSoup(response.content, "html.parser")
+    title = soup.title.get_text(" ", strip=True) if soup.title else "–"
+    links = len(soup.find_all("a"))
+    for tag in soup(["script", "style", "noscript"]):
+        tag.decompose()
+    text = " ".join(soup.get_text(" ").split())
+    beschreibung = (
+        f"HTTP {response.status_code}, {len(response.content)} Bytes, "
+        f"Titel „{title[:60]}“, {links} Links, Text „{text[:120]}“"
+    )
+    return beschreibung, bool(BOT_PRUEFUNG_RE.search(f"{title} {text}"))
 
-    # Die Eventseite enthält normalerweise viele zukünftige Termine.
-    # Falls gar nichts erkannt wird, ist eher der Seitenaufbau geändert worden
-    # als dass tatsächlich kein einziges Event existiert.
-    if not events:
-        raise RuntimeError(
-            "Keine Veranstaltungen auf der Eventseite erkannt. "
-            "Möglicherweise hat sich das Webseitenformat geändert."
+
+def fetch_events(session, versuche=ABRUF_VERSUCHE, sleep=time.sleep):
+    probleme = []
+    bot_pruefung = False
+
+    for pause, art, headers in versuche:
+        if pause:
+            sleep(pause)
+
+        try:
+            response = session.get(URL, headers=headers, timeout=20)
+            response.raise_for_status()
+        except requests.RequestException as exc:
+            print(f"Abruf {art} fehlgeschlagen: {type(exc).__name__}: {exc}")
+            probleme.append(f"{art}: {type(exc).__name__}: {exc}")
+            continue
+
+        # Bytes statt response.text: Ohne charset im HTTP-Header nimmt requests
+        # ISO-8859-1 an und macht aus "März" Zeichensalat. BeautifulSoup liest
+        # die Kodierung dagegen aus dem <meta>-Tag der Seite.
+        events = extract_events(response.content, response.url)
+        if events:
+            if probleme:
+                print(f"Hinweis: Erst der Abruf {art} hat Termine geliefert.")
+            return events
+
+        # Die Eventseite enthält normalerweise viele zukünftige Termine. Wird
+        # nichts erkannt, kam eine andere Seite an (z. B. die Bot-Prüfung)
+        # oder der Seitenaufbau hat sich geändert.
+        beschreibung, ist_bot_pruefung = describe_page(response)
+        bot_pruefung = bot_pruefung or ist_bot_pruefung
+        print(f"Abruf {art}: keine Termine erkannt ({beschreibung})")
+        probleme.append(f"{art}: {beschreibung}")
+
+    details = " | ".join(probleme)
+    if bot_pruefung:
+        raise BotPruefung(
+            "Die Bot-Prüfung der Website hat den Abruf aufgehalten. " + details
         )
-
-    return events
+    raise RuntimeError("Keine Veranstaltungen auf der Eventseite erkannt. " + details)
 
 
 # --- Nachrichten bauen -----------------------------------------------------
@@ -388,6 +456,12 @@ def main(argv=None):
         today = datetime.now(BERLIN).date()
         check_events(args.datum or today, session, notify, today)
 
+    except BotPruefung as exc:
+        # Gewünscht: An gesperrten Tagen keine Push an die Abonnenten, nur ein
+        # fehlgeschlagener Lauf in GitHub Actions.
+        print(f"Keine Push gesendet: {exc}")
+        raise
+
     except Exception as exc:
         print(f"Fehler: {type(exc).__name__}: {exc}")
 
@@ -395,7 +469,7 @@ def main(argv=None):
             notify(
                 Notification(
                     "Max-Schmeling-Halle: Skriptfehler",
-                    f"{type(exc).__name__}: {exc}"[:500],
+                    f"{type(exc).__name__}: {exc}"[:1000],
                     click=github_run_url(),
                     tags=("warning",),
                 )
