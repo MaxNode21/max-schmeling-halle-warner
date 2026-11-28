@@ -249,8 +249,8 @@ class AblaufTest(unittest.TestCase):
             self.assertRaises(RuntimeError) as fehler,
         ):
             main.fetch_events(session, sleep=lambda _: None)
-        # Beide Kennungen probiert, und die Meldung zeigt, was ankam.
-        self.assertEqual(session.get.call_count, 2)
+        # Alle Versuche gemacht, und die Meldung zeigt, was ankam.
+        self.assertEqual(session.get.call_count, len(main.ABRUF_VERSUCHE))
         self.assertIn("Wartungsarbeiten", str(fehler.exception))
         self.assertIn("HTTP 200", str(fehler.exception))
 
@@ -262,7 +262,7 @@ class AblaufTest(unittest.TestCase):
             gefunden = main.fetch_events(session, sleep=pausen.append)
 
         self.assertEqual([event.day for event in gefunden], [date(2026, 11, 28)])
-        self.assertEqual(pausen, [main.PAUSE_ZWISCHEN_ABRUFEN])
+        self.assertEqual(pausen, [15])
         kennungen = [
             aufruf.kwargs["headers"]["User-Agent"]
             for aufruf in session.get.call_args_list
@@ -275,6 +275,19 @@ class AblaufTest(unittest.TestCase):
             ],
         )
         self.assertIn("Zugriff wird geprüft", ausgabe.getvalue())
+
+    def test_erst_der_dritte_versuch_liefert_termine(self):
+        session = mock.Mock()
+        session.get.side_effect = [
+            antwort(SPERRSEITE),
+            antwort(SPERRSEITE),
+            antwort(ECHTER_AUSSCHNITT),
+        ]
+        pausen = []
+        with redirect_stdout(io.StringIO()):
+            gefunden = main.fetch_events(session, sleep=pausen.append)
+        self.assertEqual(len(gefunden), 1)
+        self.assertEqual(pausen, [15, 60])
 
     def test_http_fehler_beim_ersten_abruf_wird_ueberbrueckt(self):
         session = mock.Mock()

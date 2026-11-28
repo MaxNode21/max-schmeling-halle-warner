@@ -52,11 +52,13 @@ SKRIPT_HEADERS = {
     "Accept-Language": "de-DE,de;q=0.9",
 }
 
-ABRUF_VARIANTEN = (
-    ("als Browser", BROWSER_HEADERS),
-    ("als Skript", SKRIPT_HEADERS),
+# Die Seite lieferte dem Runner zeitweise keine Termine, Minuten später aber
+# wieder alle. Deshalb bis zu drei Versuche: (Pause davor in s, Art, Header).
+ABRUF_VERSUCHE = (
+    (0, "als Browser", BROWSER_HEADERS),
+    (15, "als Skript", SKRIPT_HEADERS),
+    (60, "erneut als Browser", BROWSER_HEADERS),
 )
-PAUSE_ZWISCHEN_ABRUFEN = 15  # Sekunden
 
 MONATE = {
     "jan": 1,
@@ -286,11 +288,11 @@ def describe_page(response):
     )
 
 
-def fetch_events(session, pause=PAUSE_ZWISCHEN_ABRUFEN, sleep=time.sleep):
+def fetch_events(session, versuche=ABRUF_VERSUCHE, sleep=time.sleep):
     probleme = []
 
-    for nummer, (art, headers) in enumerate(ABRUF_VARIANTEN):
-        if nummer:
+    for pause, art, headers in versuche:
+        if pause:
             sleep(pause)
 
         try:
